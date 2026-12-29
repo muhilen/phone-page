@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nucleo Wi-Fi board</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: system-ui, sans-serif; margin: 0 auto; padding: 20px; max-width: 480px; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  .values { display: flex; gap: 32px; margin: 24px 0; }
+  .values b { display: block; font-size: 44px; font-weight: 600; }
+  button { font: inherit; font-size: 18px; padding: 14px 24px; margin: 0 8px 8px 0; }
+  input { font: inherit; width: 100%; box-sizing: border-box; padding: 10px; margin: 4px 0 14px; }
+  .good { color: #15803d; } .bad { color: #dc2626; }
+  td, th { text-align: left; padding: 6px 20px 6px 0; }
+  [hidden] { display: none; }
+</style>
+</head>
+<body>
+<h1>Nucleo Wi-Fi board</h1>
+
+<form id="setup" hidden>
+  <p>Type your ThingSpeak keys once. They are saved only in this browser.</p>
+  <label>Sensor Read key <input id="k1" autocomplete="off" required></label>
+  <label>Control Write key <input id="k2" autocomplete="off" required></label>
+  <label>Control Read key <input id="k3" autocomplete="off" required></label>
+  <button>Save</button>
+</form>
+
+<main id="main" hidden>
+  <div>Board: <strong id="online">checking...</strong></div>
+  <div class="values">
+    <div>Temperature<b id="temp">-</b></div>
+    <div>Humidity<b id="hum">-</b></div>
+  </div>
+  <button id="on">LED ON</button><button id="off">LED OFF</button>
+  <div>LED command: <strong id="cmd">-</strong></div>
+  <div>LED on the board: <strong id="led">-</strong></div>
+  <div>Blue button presses: <strong id="btn">-</strong></div>
+  <p id="msg" role="status"></p>
+  <table><thead><tr><th>Time</th><th>Temp</th><th>Humidity</th></tr></thead><tbody id="rows"></tbody></table>
+  <p><button id="reset">Change keys</button></p>
+</main>
+
+<script>
+const API = "https://api.thingspeak.com";
+const SENSOR_ID = "3631656", CONTROL_ID = "3631660";
+const ONLINE_LIMIT = 70000;      // ms without data before OFFLINE (the board sends every 20 s)
+const WAIT_SECONDS = 16;         // free ThingSpeak needs 15 s between LED presses
+const $ = id => document.getElementById(id);
+let keys = null, timer = null;
+
+function loadKeys() { try { return JSON.parse(localStorage.getItem("ts_keys")); } catch { return null; } }
+function saveKeys(k) { try { k ? localStorage.setItem("ts_keys", JSON.stringify(k)) : localStorage.removeItem("ts_keys"); } catch {} }
+
+async function get(path) {
+  const r = await fetch(API + path, { cache: "no-store" });
+  if (!r.ok) throw new Error(r.status === 400 || r.status === 401 || r.status === 404 ? "Wrong key or channel" : "Server error " + r.status);
+  return r.json();
+}
+const onOff = v => v === "1" ? "ON" : v === "0" ? "OFF" : "-";
+const show = (v, unit) => v == null ? "-" : v + unit;
+
+async function refresh() {
+  try {
+    const data = await get(`/channels/${SENSOR_ID}/feeds.json?results=10&api_key=${encodeURIComponent(keys.k1)}`);
+    const feeds = data.feeds.reverse(), last = feeds[0];
+    if (last) {
+      const online = Date.now() - new Date(last.created_at) < ONLINE_LIMIT;
+      $("online").textContent = online ? "ONLINE" : "OFFLINE";
+      $("online").className = online ? "good" : "bad";
+      $("temp").textContent = show(last.field1, " °C");
+      $("hum").textContent = show(last.field2, " %");
+      $("led").textContent = onOff(last.field3);
+      $("btn").textContent = show(last.field4, "");
+    } else { $("online").textContent = "no data yet"; }
+    $("rows").replaceChildren(...feeds.map(f => {
+      const tr = document.createElement("tr");
+      for (const t of [new Date(f.created_at).toLocaleTimeString(), show(f.field1, " °C"), show(f.field2, " %")]) {
+        const td = document.createElement("td"); td.textContent = t; tr.append(td);
+      }
+      return tr;
+    }));
+    const c = await get(`/channels/${CONTROL_ID}/fields/1/last.json?api_key=${encodeURIComponent(keys.k3)}`);
+    $("cmd").textContent = onOff(c && c.field1);
+    if ($("msg").dataset.error) { $("msg").textContent = ""; delete $("msg").dataset.error; }
+  } catch (e) { $("msg").textContent = "Cannot read data: " + e.message; $("msg").dataset.error = "1"; }
+}
+
+function countdown(text, s) {
+  delete $("msg").dataset.error;
+  $("on").disabled = $("off").disabled = s > 0;
+  $("msg").textContent = s > 0 ? `${text} You can press again in ${s} s.` : "";
+  if (s > 0) setTimeout(countdown, 1000, text, s - 1);
+}
+
+async function setLed(value) {
+  $("on").disabled = $("off").disabled = true;
+  $("msg").textContent = "Sending...";
+  try {
+    const r = await get(`/update.json?api_key=${encodeURIComponent(keys.k2)}&field1=${value}`);
+    if (!r || !r.entry_id) return countdown("Too soon, not sent.", 5);
+    $("cmd").textContent = onOff(value);
+    countdown("Command sent.", WAIT_SECONDS);
+  } catch (e) {
+    $("on").disabled = $("off").disabled = false;
+    $("msg").textContent = "Not sent: " + e.message;
+  }
+}
+
+function start() {
+  keys = loadKeys() || keys;
+  $("setup").hidden = !!keys; $("main").hidden = !keys;
+  clearInterval(timer);
+  if (keys) { refresh(); timer = setInterval(refresh, 5000); }
+}
+$("setup").onsubmit = e => {
+  e.preventDefault();
+  keys = { k1: $("k1").value.trim(), k2: $("k2").value.trim(), k3: $("k3").value.trim() };
+  saveKeys(keys); start();
+};
+$("on").onclick = () => setLed("1");
+$("off").onclick = () => setLed("0");
+$("reset").onclick = () => { saveKeys(null); keys = null; start(); };
+start();
+</script>
+</body>
+</html>
